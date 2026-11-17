@@ -63,6 +63,7 @@ public:
         return request_.is_close;
     }
 private:
+    std::size_t data_length=5000;//单次请求最多5000字节
     RequestState state=RequestState::REQUEST_LINE;
     std::string read_buffer;
     std::size_t check_index=0;

@@ -418,6 +418,9 @@ LineStatus parse_line(std::string& data,RequestState& state,HTTP_REQUEST& reques
 
 ParseResult Httpparser::parse_request(const std::string& recvdata)
 {
+    if(read_buffer.size()+recvdata.size()>data_length){
+        return ParseResult::ERROR;
+    }
     read_buffer+=recvdata;
     while(true){
         switch(state){

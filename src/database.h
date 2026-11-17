@@ -28,3 +28,6 @@ struct enternode {
 int initialize_connect_pool(int n);
 
 response sendto_database(enternode& node,METHOD method);
+
+//工作线程都释放后开始释放连接池
+void close_connect_pool();

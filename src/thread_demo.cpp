@@ -25,6 +25,9 @@
 #include <sstream>
 #include"database.h"
 #include"json_parse.h"
+#include<signal.h>
+#include<sys/signalfd.h>
+
 constexpr int port=8080;
 constexpr int logcount=4096;
 constexpr int thread_number=15;
@@ -61,8 +64,10 @@ public:
     Httpparser parser;
     std::string response;
     std::string recv_data;//没有解析的数据
+    int dead_time=0;//接收到连接时的时间，设置一个超时(deadtime)时间，这里用来弥补对应的定时器的清理缺陷
     bool client_status=true;//表示连接存在，不用close清理clear
     bool recv_status=true;//表示接收正常.,false表示接收数据过程出现错误需要清理
+    std::string last_data;
 };
 
 //pending_log中应该存储的东西
@@ -80,6 +85,8 @@ struct log_thread{
     std::condition_variable cv;//通过这个来短暂释放锁和等待通知
     int loglevel=WARN;//初始化为3
     bool failed=false;//判断是否还是写入日志
+    //这个stopping专门用于日志线程的退出
+    bool log_stopping=false;
 };
 
 log_thread log_state;//初始化全局日志结构体
@@ -89,6 +96,7 @@ struct chirld_thread{
     std::queue<int> newclient;//存储输入的client
     int wake_fd=-1;//这个是新加入的，然后主线程会调用每次选择的工作线程
     std::mutex one;
+    int close_fd=-1;
     //这些都是要独有的
 };
 //这些是每个线程独享的，不会被其他所以知晓的
@@ -106,6 +114,7 @@ std::vector<std::unique_ptr<chirld_thread>> pending_client;
 //线程池，每个线程所在的下标与输入队列的下标的对应的
 //主线程负责初始化工作线程，pending_client由每个的事件循环初始化
 std::vector<std::thread> threads;//这是工作线程池
+
 
 
 //统一调用关闭连接，并且清除关注和map中的函数,第三个参数是决定是否在这里需要
@@ -292,10 +301,13 @@ void print_error(const char* operation,int client_fd,int level){
 }
 
 //发送所有数据
-bool send_all(const int client_fd,const std::string& response){
+bool send_all(const int epfd,const int client_fd,const std::string& response,thread_self& myself){
+    //提取上次的数据
+    std::string lastdata=myself.map[client_fd].last_data;
     std::size_t total_sent = 0;
-    while(total_sent<response.size()){
-        ssize_t i=send(client_fd,response.data()+total_sent,response.size()-total_sent,MSG_NOSIGNAL);
+    std::string send_to=lastdata+response;
+    while(total_sent<send_to.size()){
+        ssize_t i=send(client_fd,send_to.data()+total_sent,send_to.size()-total_sent,MSG_NOSIGNAL);
         if(i>0){
             total_sent+=static_cast<std::size_t>(i);
             continue;
@@ -306,12 +318,23 @@ bool send_all(const int client_fd,const std::string& response){
             std::cout<<"发送的数据为0";
             return false;
         }
+        //要么被其他所终止
         if(errno == EINTR){
             continue;
+        }
+        //说明当前是因为异常是EAGAIN（代表发送缓冲区可能满或者rwnd或者cwnd限制导致）
+        if(errno==EAGAIN){
+            //从还没有发送的开始记录
+            myself.map[client_fd].last_data=send_to.substr(total_sent);
+            if(!set_client_event(myself,epfd,client_fd,EPOLL_CTL_MOD,now.client_fd,EPOLLOUT)){
+                return false;
+            }
+            return true;
         }
         print_error("send()",client_fd);
         return false;
     }
+    myself.map[client_fd].last_data="";
     std::string record;
     record+="响应发送成功:";
     record+="\t";
@@ -629,6 +652,17 @@ void client_fd_ready_EPOLLIN(int client_fd,int epfd,thread_self& myself){
         Connection i;
         myself.map[client_fd]=i;
     }
+    timespec nowtime{};
+    clock_gettime(CLOCK_MONOTONIC,&nowtime);
+    int starttime=nowtime.tv_sec;//读取当前计时器里面的当前时间
+    if(myself.map[client_fd].dead_time==0){
+        myself.map[client_fd].dead_time=starttime+20;//设置为第一次接收数据后的20秒
+    }
+    if(starttime>myself.map[client_fd].dead_time){
+        //如果超过之前设计的时间就之前,就直接完整的清理连接
+        client_clear(client_fd,epfd,true,myself);
+        return ;
+    }
     std::vector<std::string> response_request=recv_data(client_fd,epfd,myself);
     if(response_request.empty()){
         if(!myself.map[client_fd].recv_status||!myself.map[client_fd].client_status){
@@ -659,9 +693,14 @@ void client_fd_ready_EPOLLOUT(int client_fd,int epfd,uint32_t ready,thread_self&
         log_message_write(INFO,"客户端关闭连接",client_fd);
     }
     std::string response=myself.map[client_fd].response;
-    if(send_all(client_fd,response)){
+    if(send_all(epfd,client_fd,response,myself)){
         myself.map[client_fd].response="";
+        if(!myself.map[client_fd].last_data.empty()){
+            //这里直接返回，因为当前响应还没有发送完成，所以直接返回（send_all已经重启对epollout的监听）
+            return;
+        }
     }else{
+        //要么是没有发完遇到其他错误（除开EAGAIN）,或者是因为EAGAIN然后在重启监听写的时候遇到错误
         client_clear(client_fd,epfd,true,myself);
         return;//提前终止即可
     }
@@ -815,9 +854,12 @@ void worker_log(){
         std::unique_lock<std::mutex> lock(log_state.log_mutex);
         //队列为空时释放锁并等待，被唤醒后重新取得锁，再检查队列是否非空。
         log_state.cv.wait(lock,[]{
-            return !log_state.pending_log.empty()||log_state.failed;
+            //三种情况，有日志，打开失败，有停止通知
+            return !log_state.pending_log.empty()||log_state.failed||log_state.log_stopping;
         });
-        if(log_state.failed&&log_state.pending_log.empty()){
+        //空的同时，要么有错，要么有停止通知，就直接return
+        if((log_state.failed||log_state.log_stopping)&&log_state.pending_log.empty()){
+            //跳出循环
             return;
         }
         //进行到这里说明已经不为空并且现在有锁
@@ -904,11 +946,16 @@ void worker(chirld_thread& nowthread){
     event.events=EPOLLIN;
     event.data.fd=wake_fd;
     epoll_ctl(epfd,EPOLL_CTL_ADD,wake_fd,&event);
+    epoll_event clevent{};
+    clevent.events=EPOLLIN;
+    clevent.data.fd=nowthread.close_fd;
+    epoll_ctl(epfd,EPOLL_CTL_ADD,nowthread.close_fd,&clevent);
     epoll_event tevent{};
     tevent.events=EPOLLIN;
     tevent.data.fd=tfd;
     epoll_ctl(epfd,EPOLL_CTL_ADD,tfd,&tevent);
-    while(true){
+    bool is_continue=true;
+    while(is_continue){
         epoll_event recv_event[1024];
         int recv_size=epoll_wait(epfd,recv_event,1024,-1);
         myself.old_client.clear();//调用结构体的
@@ -955,6 +1002,19 @@ void worker(chirld_thread& nowthread){
                 //将之前的全局变量转换为当前的线程独有变量
                 tfd_ready_EPOLLIN(tfd,epfd,myself);
                 continue;
+            }else if(current_fd==nowthread.close_fd){
+                //检测到关闭信号
+                while(!nowthread.newclient.empty()){
+                    close(nowthread.newclient.front());
+                    nowthread.newclient.pop();
+                }
+                while (!myself.map.empty()) {
+                    int client_fd = myself.map.begin()->first;
+                    client_clear(client_fd, epfd, true, myself);
+                }
+                close(tfd);
+                is_continue=false;
+                break;//退出循环
             }else{
                 //或者是client_fd可读，说明当前有可读或者可写
                 //以下函数进行封装
@@ -983,6 +1043,8 @@ void worker(chirld_thread& nowthread){
             }
         }
     }
+    close(epfd);
+    return;
 }
 
 //初始化线程池的函数，参数就是线程池数量
@@ -991,6 +1053,8 @@ void initialize(int n){
         //在这里创建wake_fd可以避免初始化线程的时候wake_fd还没有初始化主线程就已经开始运行了
         std::unique_ptr<chirld_thread> now=std::make_unique<chirld_thread>();
         now->wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+        //注册关闭通知方式
+        now->close_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
         pending_client.push_back(std::move(now));
     }
     //初始化
@@ -1002,6 +1066,53 @@ void initialize(int n){
     return;
 }
 
+//工作线程的通知关闭函数
+void stop_worker(){
+    for(int i=0;i<thread_number;i++){
+        std::uint64_t value = 1;
+        //唤醒每个线程的close事件，
+        write(pending_client[i]->close_fd,&value,sizeof(value));
+    }
+    //等待所有的关闭
+    for(int i=0;i<thread_number;i++){
+        threads[i].join();
+    }
+    return;
+}
+
+//日志线程的通知关闭函数,并且等待关闭
+void stop_log(std::thread& mylog_thread){
+    {
+        std::lock_guard<std::mutex> lock(log_state.log_mutex);
+        log_state.log_stopping=true;
+    }
+    log_state.cv.notify_one();
+    mylog_thread.join();
+    return;
+}
+
+//clear 当前剩下的资源,如果当前资源没有创建就填-1
+void clear_all(int epfd,int listen_fd,int signal_fd){
+    if(epfd!=-1){
+        close(epfd);
+    }
+    if(listen_fd!=-1){
+        close(listen_fd);
+    }
+    if(signal_fd!=-1){
+        close(signal_fd);
+    }
+    if(!pending_client.empty()){
+        for(int i=0;i<thread_number;i++){
+            close(pending_client[i]->wake_fd);
+            close(pending_client[i]->close_fd);
+        }
+        for(int i=0;i<thread_number;i++){
+            pending_client.pop_back();
+        }
+    }
+    return ;
+}
 
 
 int main(int argc, char* argv[]){
@@ -1016,12 +1127,31 @@ int main(int argc, char* argv[]){
             now.client_fd=Mode_fd::LT;
         }
     }
+    //初始化线程池之前需要先进行退出信号的注册（）
+    sigset_t mask;
+    sigemptyset(&mask);//创建空信号集合
+    sigaddset(&mask,SIGINT);//ctrl+c信号
+    sigaddset(&mask,SIGTERM);//终止请求信号
+    int rc=pthread_sigmask(SIG_BLOCK,&mask,nullptr);
+    if(rc!=0){
+        print_error("pthread_sigmask",-1,ERROR);
+        return 1;
+    }
+    int signal_fd=signalfd(-1,&mask,SFD_NONBLOCK|SFD_CLOEXEC);
+    if(signal_fd==-1){
+        print_error("signalfd",-1,ERROR);   
+        return 1;
+    }
     //在启动之前初始化线程池(工作线程池)
     //根据最上面的函数来确定
     int n=thread_number;
     initialize(n);
     //初始化连接池，调用外部写好的接口部分
     if (initialize_connect_pool(connect_number) != 0){
+        //线程池初始化失败
+        stop_worker();
+        close_connect_pool();
+        clear_all(-1,-1,signal_fd);
         return 1;
     }
     //后面就只需要调用对应的操作，就是在解析好HTTP请求之后，根据方法的不同来获取输入
@@ -1031,12 +1161,20 @@ int main(int argc, char* argv[]){
     const int listen_fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
     if(listen_fd<0){
         print_error("socket()",-1,FATAL);
+        stop_worker();
+        stop_log(mylog_thread);
+        close_connect_pool();
+        clear_all(-1,-1,signal_fd);
         return 1;
     }
     const int reuse=1;
     //可复用端口
     if(setsockopt(listen_fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse))<0){
         print_error("setsockopt()",-1,FATAL);
+        stop_worker();
+        stop_log(mylog_thread);
+        close_connect_pool();
+        clear_all(-1,listen_fd,signal_fd);
         return 1;
     }
     //bind可封装
@@ -1049,16 +1187,28 @@ int main(int argc, char* argv[]){
                     sizeof(server_address));
     if(bind_status<0){
         print_error("bind()",-1,FATAL);
+        stop_worker();
+        stop_log(mylog_thread);
+        close_connect_pool();
+        clear_all(-1,listen_fd,signal_fd);
         return 1;
     }
     int listen_status=listen(listen_fd,logcount);
     if(listen_status<0){
         print_error("listen()",-1,FATAL);
+        stop_worker();
+        stop_log(mylog_thread);
+        close_connect_pool();
+        clear_all(-1,listen_fd,signal_fd);
         return 1;
     }
     int epfd=epoll_create1(EPOLL_CLOEXEC);
     if(epfd<0){
         print_error("epoll_create1()",-1,FATAL);
+        stop_worker();
+        stop_log(mylog_thread);
+        close_connect_pool();
+        clear_all(-1,listen_fd,signal_fd);
         return 1;
     }
     log_message_write(INFO,"epoll实例创建成功",-1);
@@ -1079,12 +1229,28 @@ int main(int argc, char* argv[]){
     int epoll_ctl_status=epoll_ctl(epfd,EPOLL_CTL_ADD,listen_fd,&event);
     if(epoll_ctl_status<0){ 
         print_error("epoll_ctl()",-1,FATAL);
+        stop_worker();
+        stop_log(mylog_thread);
+        close_connect_pool();
+        clear_all(epfd,listen_fd,signal_fd);
+        return 1;
+    }
+    epoll_event signal_event{};
+    signal_event.data.fd=signal_fd;
+    signal_event.events=EPOLLIN;//可读
+    if(epoll_ctl(epfd,EPOLL_CTL_ADD,signal_fd,&signal_event)==-1){
+        log_message_write(FATAL,"监听signal_fd失败",-1);
+        stop_worker();
+        stop_log(mylog_thread);
+        close_connect_pool();
+        clear_all(epfd,listen_fd,signal_fd);
         return 1;
     }
     log_message_write(INFO,"epoll初始监听listen_fd成功",-1);
     int index=0;
     //这个的初始下标，不会影响当前的，但是可以多批次维持顺序
-    while(true){
+    bool is_continue=true;
+    while(is_continue){
         epoll_event recv_event[1024]{};
         int recvsize=epoll_wait(epfd,recv_event,1024,-1);
         if(recvsize<0){
@@ -1092,17 +1258,39 @@ int main(int argc, char* argv[]){
                 continue;
             }
             print_error("epoll_wait()",-1,FATAL);
+            stop_worker();
+            stop_log(mylog_thread);
+            close_connect_pool();
+            clear_all(epfd,listen_fd,signal_fd);
             return 1;
         }
         //因为主线程只监听了listen_fd所以就只有listen_fd可读，
         for(int i=0;i<recvsize;i++){
-            //因为只监听listen_fd所以一定是listen_fd
-            if(!listen_fd_ready(listen_fd,epfd,index)){
-                return 1;
-            }else{
-                continue;
+            int current=recv_event[i].data.fd;
+            if(current==listen_fd){
+                //因为只监听listen_fd所以一定是listen_fd
+                if(!listen_fd_ready(listen_fd,epfd,index)){
+                    stop_worker();
+                    stop_log(mylog_thread);
+                    close_connect_pool();
+                    clear_all(epfd,listen_fd,signal_fd);
+                    return 1;
+                }else{
+                    continue;
+                }    
+            }else if(current==signal_fd){
+                stop_worker();
+                is_continue=false;
+                break;
+                //所有唤醒之后，然后里面会对应的清理独立资源
             }
-
         }
     }
+    //关闭日志线程,并且等待关闭成功
+    stop_log(mylog_thread);
+    //清理资源
+    clear_all(epfd,listen_fd,signal_fd);
+    //清理连接池·,工作线程都结束后开始释放
+    close_connect_pool();
+    return 0;
 }

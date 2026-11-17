@@ -38,6 +38,17 @@ int initialize_connect_pool(int n){
     return 0;
 }
 
+//关闭连接池，释放连接池，不需要锁，因为是在所有工作线程完成之后释放，所以就可以直接释放不用得到锁
+void close_connect_pool(){
+    while(!free_pool.empty()){
+        free_pool.pop();
+    }  
+    while(!connect_pool.empty()){
+        connect_pool.pop_back();
+    }
+    return;
+} 
+
 //借用到连接
 MYSQL* get_connect(){
     std::unique_lock<std::mutex> lock(connect_mutex);
